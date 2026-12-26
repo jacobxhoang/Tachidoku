@@ -332,6 +332,7 @@ extension VirtualMachine {
 
     private func installJavaCharsetStandIns() {
         let charset = "java.nio.charset.Charset"
+        let charsetType = "Ljava/nio/charset/Charset;"
         for (field, name) in [
             ("UTF_8", "UTF-8"), ("ISO_8859_1", "ISO-8859-1"), ("US_ASCII", "US-ASCII"),
             ("UTF_16", "UTF-16"), ("UTF_16BE", "UTF-16BE"), ("UTF_16LE", "UTF-16LE"),
@@ -341,10 +342,10 @@ extension VirtualMachine {
             libraryStaticFields["java.nio.charset.Charset.\(field)"] = UInt64(handle)
             libraryStaticFields["kotlin.text.Charsets.\(field)"] = UInt64(handle)
         }
-        register("\(charset).forName(Ljava/lang/String;)\(charset);") { vm, args in
+        register("\(charset).forName(Ljava/lang/String;)\(charsetType)") { vm, args in
             .object(vm.allocateForeign(charset, NativeCharset(vm.broadNormalizedCharset(vm.text(args, 0)))))
         }
-        register("\(charset).defaultCharset()\(charset);") { vm, _ in
+        register("\(charset).defaultCharset()\(charsetType)") { vm, _ in
             .object(vm.allocateForeign(charset, NativeCharset("UTF-8")))
         }
         register("\(charset).isSupported(Ljava/lang/String;)Z") { vm, args in
@@ -372,7 +373,7 @@ extension VirtualMachine {
         register("\(charset).hashCode()I") { vm, args in
             .int(vm.valueHash(vm.stringHandle(vm.broadCharsetName(vm.handle(args, 0)))))
         }
-        register("\(charset).compareTo(\(charset);)I") { vm, args in
+        register("\(charset).compareTo(\(charsetType))I") { vm, args in
             let left = vm.broadCharsetName(vm.handle(args, 0))
             let right = vm.broadCharsetName(vm.handle(args, 1))
             return .int(vm.javaCompare(left, right))
@@ -388,7 +389,7 @@ extension VirtualMachine {
             return .object(vm.listHandle(names))
         }
         register("\(charset).canEncode()Z") { _, _ in .int(1) }
-        register("\(charset).contains(\(charset);)Z") { vm, args in
+        register("\(charset).contains(\(charsetType))Z") { vm, args in
             let left = vm.broadCharsetName(vm.handle(args, 0)).uppercased()
             let right = vm.broadCharsetName(vm.handle(args, 1)).uppercased()
             return .int(left == right || right == "US-ASCII" || (left == "UTF-8" && right == "ISO-8859-1") ? 1 : 0)

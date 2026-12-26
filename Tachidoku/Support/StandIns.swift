@@ -343,6 +343,7 @@ final class NativePreferences {
     var strings: [String: String] = [:]
     var integers: [String: Int32] = [:]
     var longs: [String: Int64] = [:]
+    var floats: [String: Float] = [:]
     var stringSets: [String: [String]] = [:]
     var storageKey: String = ""
 }
@@ -562,6 +563,11 @@ extension VirtualMachine {
         installJavaBigIntegerStandIns()
         installCryptoAndroidStandIns()
         installStreamStandIns()
+        installKotlinCoverageStandIns()
+        installIOCoverageStandIns()
+        installMathCryptoCoverageStandIns()
+        installPlatformCoverageStandIns()
+        installExtraCoverageStandIns()
     }
 
     func handle(_ arguments: [UInt32], _ index: Int) -> UInt32 {
@@ -2910,6 +2916,7 @@ extension VirtualMachine {
             preferences?.booleans = [:]
             preferences?.integers = [:]
             preferences?.longs = [:]
+            preferences?.floats = [:]
             preferences?.stringSets = [:]
             return .object(vm.handle(args, 0))
         }
@@ -4833,7 +4840,7 @@ extension VirtualMachine {
             "java.lang.UnsupportedOperationException", "java.lang.ClassCastException",
             "java.lang.NullPointerException", "java.lang.ArithmeticException",
             "java.lang.IndexOutOfBoundsException", "java.lang.ArrayIndexOutOfBoundsException",
-            "java.lang.NumberFormatException", "java.lang.NoSuchElementException",
+            "java.lang.NumberFormatException", "java.lang.NoSuchElementException", "java.util.NoSuchElementException",
             "okhttp3.ProtocolException", "java.net.SocketTimeoutException", "java.net.UnknownHostException",
             "javax.net.ssl.SSLException", "kotlin.NotImplementedError", "java.lang.Error",
         ] {

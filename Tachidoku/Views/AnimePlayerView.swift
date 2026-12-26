@@ -7,6 +7,7 @@
 //
 
 import AVFoundation
+import AVKit
 import Observation
 import SwiftUI
 import UIKit
@@ -27,6 +28,8 @@ final class AnimePlayback {
     private(set) var currentTime: Double = 0
     private(set) var duration: Double = 0
     private(set) var didEnd = false
+    private(set) var playbackSpeed: Float = 1.0
+    private(set) var isMuted = false
 
     @ObservationIgnored private var statusObservation: NSKeyValueObservation?
     @ObservationIgnored private var timeControlObservation: NSKeyValueObservation?
@@ -106,6 +109,7 @@ final class AnimePlayback {
                 case .readyToPlay:
                     self.isReady = true
                     if self.player.timeControlStatus != .playing, self.player.rate == 0 {
+                        self.player.defaultRate = self.playbackSpeed
                         self.player.play()
                     }
                 case .failed:
@@ -118,6 +122,8 @@ final class AnimePlayback {
                 }
             }
         }
+        player.isMuted = isMuted
+        player.defaultRate = playbackSpeed
         player.replaceCurrentItem(with: item)
         player.play()
     }
@@ -160,6 +166,7 @@ final class AnimePlayback {
             player.pause()
         } else {
             if duration > 0, currentTime >= duration - 0.25 { seek(to: 0) }
+            player.defaultRate = playbackSpeed
             player.play()
         }
     }
@@ -174,6 +181,20 @@ final class AnimePlayback {
 
     func skip(by seconds: Double) {
         seek(to: currentTime + seconds)
+    }
+
+    func setSpeed(_ speed: Float) {
+        guard speed > 0 else { return }
+        playbackSpeed = speed
+        player.defaultRate = speed
+        if player.timeControlStatus == .playing {
+            player.rate = speed
+        }
+    }
+
+    func toggleMute() {
+        isMuted.toggle()
+        player.isMuted = isMuted
     }
 }
 
@@ -198,7 +219,6 @@ struct AnimePlayerView: View {
     @State private var controlsVisible = true
     @State private var hideTask: Task<Void, Never>?
     @State private var isScrubbing = false
-    @State private var scrubTime: Double = 0
     @State private var currentEpisode: Chapter?
     @State private var playlist: [Chapter] = []
     @State private var selectedSubtitle: VideoTrack?
@@ -206,11 +226,40 @@ struct AnimePlayerView: View {
     /// Bumped when the episode's streams are asked for again, so an answer for the episode
     /// left behind does not land over the one now open.
     @State private var streamGeneration = 0
+    @State private var isPortrait = true
+    @State private var showsFullTitle = false
+    @State private var collapseTitleTask: Task<Void, Never>?
+
+    private static let playbackSpeeds: [Float] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
 
     private var source: (any MangaSource)? { store.source(id: manga.sourceID) }
 
     /// The episode playing: the one this screen opened with, or the next one chosen at its end.
     private var activeEpisode: Chapter { currentEpisode ?? episode }
+
+    private var isPad: Bool { UIDevice.current.userInterfaceIdiom == .pad }
+    private var isPortraitPhone: Bool { isPortrait && !isPad }
+
+    private var playerTitle: String {
+        let name = activeEpisode.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return name.isEmpty ? manga.title : name
+    }
+
+    /// "EP 12", with the episode's own name after it when the source gave one.
+    private var episodeLine: String {
+        let name = activeEpisode.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let number = activeEpisode.number
+        guard number.isFinite, number >= 0 else { return name.uppercased() }
+        let label = "EP \(activeEpisode.numberText)"
+        guard !name.isEmpty else { return label }
+        let normalized = name.lowercased()
+        let short = "ep" + activeEpisode.numberText
+        let long = "episode " + activeEpisode.numberText
+        if normalized == short || normalized == long || normalized == label.lowercased() {
+            return label
+        }
+        return "\(label) · \(name)"
+    }
 
     private var orderedEpisodes: [Chapter] {
         playlist.isEmpty ? [activeEpisode] : playlist
@@ -244,6 +293,20 @@ struct AnimePlayerView: View {
             }
         }
         return nil
+    }
+
+    private var skipRanges: [ClosedRange<Double>] {
+        guard let stream = selectedStream else { return [] }
+        return stream.timestamps.compactMap { timestamp in
+            guard Self.skipTitle(for: timestamp.type) != nil, timestamp.end > timestamp.start else { return nil }
+            return timestamp.start...timestamp.end
+        }
+    }
+
+    private var subtitleBottomInset: CGFloat {
+        guard controlsVisible else { return 44 }
+        if isPortraitPhone { return activeSkipRange != nil ? 244 : 200 }
+        return activeSkipRange != nil ? 176 : 136
     }
 
     private static func skipTitle(for type: String) -> String? {
@@ -290,22 +353,18 @@ struct AnimePlayerView: View {
                     .allowsHitTesting(false)
             }
 
+            if selectedStream != nil, playback.error == nil, controlsVisible, !playback.didEnd,
+               playback.isReady, !playback.isWaiting {
+                centerControls
+                    .transition(.opacity)
+            }
+
             if playback.didEnd, playback.error == nil, selectedStream != nil {
                 episodeEndedCard
             }
 
             if let subtitle = activeSubtitleText {
-                Text(subtitle)
-                    .font(.title3.weight(.semibold))
-                    .foregroundStyle(.white)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    .padding(.horizontal, 24)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-                    .padding(.bottom, controlsVisible ? 176 : 64)
-                    .allowsHitTesting(false)
+                subtitleOverlay(subtitle)
             }
 
             VStack(spacing: 0) {
@@ -315,18 +374,15 @@ struct AnimePlayerView: View {
                 }
                 Spacer(minLength: 0)
                 if selectedStream != nil, controlsVisible {
-                    transportBar
+                    bottomBar
                         .transition(.opacity)
                 }
             }
         }
-        .overlay(alignment: .bottomTrailing) {
-            if let skip = activeSkipRange {
-                skipButton(skip)
-                    .padding(.trailing, 16)
-                    .padding(.bottom, controlsVisible ? 132 : 28)
-                    .transition(.opacity)
-            }
+        .onGeometryChange(for: Bool.self) { proxy in
+            proxy.size.height > proxy.size.width
+        } action: { portrait in
+            isPortrait = portrait
         }
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: controlsVisible)
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: activeSkipRange != nil)
@@ -379,227 +435,374 @@ struct AnimePlayerView: View {
         }
     }
 
-    // MARK: - Controls
+    // MARK: - Top bar
 
     private var topBar: some View {
-        HStack(spacing: 10) {
+        HStack(alignment: .top, spacing: isPad ? 16 : 10) {
             Button {
                 dismiss()
             } label: {
                 Image(systemName: "xmark")
-                    .font(.title3.weight(.medium))
-                    .frame(width: 44, height: 44)
-                    .contentShape(.circle)
+                    .font(.system(size: isPad ? 24 : 18, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: isPad ? 56 : 44, height: isPad ? 56 : 44)
+                    .contentShape(Circle())
             }
             .buttonStyle(.plain)
-            .glassEffect(.regular.interactive(), in: .circle)
-            .foregroundStyle(.primary)
+            .glassEffect(.regular.interactive(), in: Circle())
+            .shadow(color: .black.opacity(0.3), radius: 6)
             .accessibilityLabel("Close player")
 
-            Spacer(minLength: 8)
+            titleButton
 
-            VStack(spacing: 2) {
-                Text(activeEpisode.name)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.primary)
-                    .lineLimit(2)
-                    .multilineTextAlignment(.center)
-                    .minimumScaleFactor(0.9)
-                    .shadow(color: .black.opacity(0.45), radius: 3)
-                Text(manga.title)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .shadow(color: .black.opacity(0.45), radius: 3)
-            }
-            .frame(maxWidth: .infinity)
-
-            Spacer(minLength: 8)
-
-            if !hosters.isEmpty {
-                streamMenu
-            }
+            topRightCapsule
         }
-        .padding(.horizontal, 16)
-        .padding(.top, 8)
-        .padding(.bottom, 10)
+        .padding(.horizontal, isPad ? 30 : 20)
+        .padding(.top, isPad ? 18 : 8)
+        .padding(.bottom, 16)
     }
 
-    private var streamMenu: some View {
-        Menu {
-            Section("Server") {
-                ForEach(hosters) { hoster in
-                    Button {
-                        Task { await choose(hoster) }
-                    } label: {
-                        if selectedHoster?.id == hoster.id {
-                            Label(hoster.name, systemImage: "checkmark")
-                        } else {
-                            Text(hoster.name)
+    private var titleButton: some View {
+        Button {
+            toggleFullTitle()
+        } label: {
+            Text(playerTitle)
+                .font(isPad ? .title3.weight(.semibold) : .subheadline.weight(.semibold))
+                .foregroundStyle(.white)
+                .multilineTextAlignment(.center)
+                .lineLimit(showsFullTitle ? nil : 1)
+                .truncationMode(.tail)
+                .fixedSize(horizontal: false, vertical: showsFullTitle)
+                .shadow(color: .black.opacity(0.5), radius: 4)
+                .frame(maxWidth: .infinity, minHeight: isPad ? 56 : 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(playerTitle)
+        .accessibilityHint(showsFullTitle ? "" : "Shows the whole title")
+    }
+
+    private var topRightCapsule: some View {
+        Group {
+            if isPortrait {
+                VStack(spacing: isPad ? 14 : 8) { topRightButtons }
+                    .padding(.horizontal, isPad ? 6 : 4)
+                    .padding(.vertical, isPad ? 12 : 8)
+            } else {
+                HStack(spacing: isPad ? 14 : 8) { topRightButtons }
+                    .padding(.horizontal, isPad ? 12 : 8)
+                    .padding(.vertical, isPad ? 6 : 4)
+            }
+        }
+        .glassEffect(.regular, in: Capsule())
+    }
+
+    @ViewBuilder
+    private var topRightButtons: some View {
+        let iconSize: CGFloat = isPad ? 20 : 15
+        let frameSize: CGFloat = isPad ? 44 : 32
+
+        AirPlayRouteButton()
+            .frame(width: frameSize, height: frameSize)
+            .accessibilityLabel("AirPlay")
+
+        Button {
+            playback.toggleMute()
+            scheduleHide()
+        } label: {
+            Image(systemName: playback.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                .font(.system(size: iconSize, weight: .medium))
+                .foregroundStyle(.white)
+                .frame(width: frameSize, height: frameSize)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(playback.isMuted ? "Unmute" : "Mute")
+    }
+
+    private func toggleFullTitle() {
+        withAnimation(.easeInOut(duration: 0.2)) { showsFullTitle.toggle() }
+        collapseTitleTask?.cancel()
+        guard showsFullTitle else { return }
+        collapseTitleTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(5))
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeInOut(duration: 0.2)) { showsFullTitle = false }
+        }
+    }
+
+    // MARK: - Center controls
+
+    private var centerControls: some View {
+        HStack(spacing: isPad ? 60 : 40) {
+            centerButton(
+                symbol: "gobackward.10",
+                size: isPad ? 80 : 60,
+                iconSize: isPad ? 44 : 32,
+                label: "Back 10 seconds"
+            ) {
+                playback.skip(by: -10)
+                if controlsVisible { scheduleHide() }
+            }
+
+            centerButton(
+                symbol: playback.isPlaying ? "pause.fill" : "play.fill",
+                size: isPad ? 100 : 72,
+                iconSize: isPad ? 56 : 40,
+                label: playback.isPlaying ? "Pause" : "Play"
+            ) {
+                playback.togglePlay()
+            }
+
+            centerButton(
+                symbol: "goforward.10",
+                size: isPad ? 80 : 60,
+                iconSize: isPad ? 44 : 32,
+                label: "Forward 10 seconds"
+            ) {
+                playback.skip(by: 10)
+                if controlsVisible { scheduleHide() }
+            }
+        }
+    }
+
+    private func centerButton(
+        symbol: String,
+        size: CGFloat,
+        iconSize: CGFloat,
+        label: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: iconSize))
+                .foregroundStyle(.white)
+                .frame(width: size, height: size)
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .glassEffect(.regular.interactive(), in: Circle())
+        .shadow(color: .black.opacity(0.3), radius: 6, x: 0, y: 3)
+        .accessibilityLabel(label)
+    }
+
+    // MARK: - Bottom bar
+
+    private var bottomBar: some View {
+        VStack(spacing: 6) {
+            if isPortraitPhone {
+                VStack(alignment: .leading, spacing: 8) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        titleBlock
+                        if let skip = activeSkipRange {
+                            skipButton(skip)
                         }
                     }
-                    .disabled(hoster.videos.isEmpty && (hoster.lazyKey ?? "").isEmpty)
+                    HStack {
+                        Spacer(minLength: 0)
+                        controlGroup
+                    }
                 }
+                .padding(.horizontal, 20)
+            } else {
+                HStack(alignment: .bottom, spacing: isPad ? 16 : 8) {
+                    VStack(alignment: .leading, spacing: isPad ? 10 : 6) {
+                        titleBlock
+                        if let skip = activeSkipRange {
+                            skipButton(skip)
+                        }
+                    }
+                    .layoutPriority(1)
+
+                    Spacer(minLength: 8)
+
+                    controlGroup
+                }
+                .padding(.horizontal, isPad ? 30 : 20)
+            }
+
+            PlayerProgressBar(
+                currentTime: playback.currentTime,
+                duration: playback.duration,
+                ranges: skipRanges,
+                onScrubStart: {
+                    isScrubbing = true
+                    hideTask?.cancel()
+                },
+                onSeek: { time in
+                    playback.seek(to: time)
+                },
+                onScrubEnd: {
+                    isScrubbing = false
+                    scheduleHide()
+                }
+            )
+            .padding(.horizontal, isPad ? 30 : 20)
+        }
+        .padding(.bottom, isPad ? 18 : 10)
+    }
+
+    private var titleBlock: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            if !episodeLine.isEmpty {
+                Text(episodeLine)
+                    .font(.system(size: isPad ? 16 : 14, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.6))
+                    .lineLimit(1)
+            }
+            Text(manga.title)
+                .font(.system(size: isPad ? 24 : 20, weight: .heavy))
+                .foregroundStyle(.white)
+                .lineLimit(1)
+        }
+        .shadow(color: .black.opacity(0.4), radius: 4)
+    }
+
+    private var controlGroup: some View {
+        HStack(spacing: 0) {
+            if loadingHosterID != nil {
+                ProgressView()
+                    .controlSize(.small)
+                    .tint(.white)
+                    .frame(width: 36, height: 34)
+            } else if !hosters.isEmpty {
+                PlayerMenuButton(
+                    menuTitle: "Server",
+                    label: .symbol("list.bullet", size: 15, weight: .medium),
+                    items: serverMenuItems,
+                    onOpen: pinControls
+                )
+                .frame(width: 36, height: 34)
+                .contentShape(Rectangle())
             }
 
             if let videos = selectedHoster?.videos, !videos.isEmpty {
-                Section("Quality") {
-                    ForEach(videos) { video in
-                        Button {
-                            select(video)
-                        } label: {
-                            if selectedStream?.id == video.id {
-                                Label(video.qualityLabel, systemImage: "checkmark")
-                            } else {
-                                Text(video.qualityLabel)
-                            }
-                        }
-                    }
-                }
+                PlayerMenuButton(
+                    menuTitle: "Quality",
+                    label: .symbol("4k.tv", size: 15, weight: .medium),
+                    items: { qualityMenuItems(videos) },
+                    onOpen: pinControls
+                )
+                .frame(width: 36, height: 34)
+                .contentShape(Rectangle())
             }
 
             if let tracks = selectedStream?.subtitles, !tracks.isEmpty {
-                Section("Subtitles") {
-                    Button {
-                        selectSubtitle(nil)
-                    } label: {
-                        if selectedSubtitle == nil {
-                            Label("Off", systemImage: "checkmark")
-                        } else {
-                            Text("Off")
-                        }
-                    }
-                    let uniqueTracks = tracks.reduce(into: [VideoTrack]()) { result, track in
-                        if !result.contains(track) { result.append(track) }
-                    }
-                    ForEach(uniqueTracks, id: \.self) { track in
-                        Button {
-                            selectSubtitle(track)
-                        } label: {
-                            let label = subtitleLabel(track)
-                            if selectedSubtitle?.url == track.url, selectedSubtitle?.lang == track.lang {
-                                Label(label, systemImage: "checkmark")
-                            } else {
-                                Text(label)
-                            }
-                        }
-                    }
-                }
-            }
-        } label: {
-            Group {
-                if loadingHosterID != nil {
-                    ProgressView()
-                        .controlSize(.small)
-                        .tint(.primary)
-                } else {
-                    Image(systemName: "slider.horizontal.3")
-                        .font(.title3.weight(.medium))
-                }
-            }
-            .frame(width: 44, height: 44)
-            .contentShape(.circle)
-            .glassEffect(.regular.interactive(), in: .circle)
-            .foregroundStyle(.primary)
-        }
-        .accessibilityLabel("Choose server and quality")
-    }
-
-    private var transportBar: some View {
-        VStack(spacing: 12) {
-            GlassEffectContainer(spacing: 14) {
-                HStack(spacing: 20) {
-                    Button {
-                        playback.skip(by: -10)
-                    } label: {
-                        Image(systemName: "gobackward.10")
-                            .font(.title3)
-                            .frame(width: 44, height: 44)
-                            .contentShape(.circle)
-                    }
-                    .buttonStyle(.plain)
-                    .glassEffect(.regular.interactive(), in: .circle)
-                    .accessibilityLabel("Back 10 seconds")
-
-                    Button {
-                        playback.togglePlay()
-                    } label: {
-                        Image(systemName: playback.isPlaying ? "pause.fill" : "play.fill")
-                            .font(.title2)
-                            .frame(width: 54, height: 54)
-                            .contentShape(.circle)
-                    }
-                    .buttonStyle(.plain)
-                    .glassEffect(.regular.interactive(), in: .circle)
-                    .accessibilityLabel(playback.isPlaying ? "Pause" : "Play")
-
-                    Button {
-                        playback.skip(by: 10)
-                    } label: {
-                        Image(systemName: "goforward.10")
-                            .font(.title3)
-                            .frame(width: 44, height: 44)
-                            .contentShape(.circle)
-                    }
-                    .buttonStyle(.plain)
-                    .glassEffect(.regular.interactive(), in: .circle)
-                    .accessibilityLabel("Forward 10 seconds")
-                }
-                .foregroundStyle(.primary)
-            }
-
-            VStack(spacing: 4) {
-                Slider(
-                    value: scrubBinding,
-                    in: 0...max(playback.duration, 0.1),
-                    onEditingChanged: { editing in
-                        if editing {
-                            scrubTime = playback.currentTime
-                            isScrubbing = true
-                            hideTask?.cancel()
-                        } else {
-                            isScrubbing = false
-                            playback.seek(to: scrubTime)
-                            scheduleHide()
-                        }
-                    }
+                PlayerMenuButton(
+                    menuTitle: "Subtitles",
+                    label: .symbol("captions.bubble.fill", size: 15, weight: .medium),
+                    items: { subtitleMenuItems(tracks) },
+                    onOpen: pinControls
                 )
-                .tint(.white)
-                .disabled(playback.duration <= 0)
-                .padding(.horizontal, 14)
-                .padding(.top, 10)
-
-                HStack {
-                    Text(Self.timeText(isScrubbing ? scrubTime : playback.currentTime))
-                        .font(.caption)
-                        .monospacedDigit()
-                        .foregroundStyle(.primary)
-                    Spacer()
-                    Text(Self.timeText(playback.duration))
-                        .font(.caption)
-                        .monospacedDigit()
-                        .foregroundStyle(.secondary)
-                }
-                .padding(.horizontal, 16)
-                .padding(.top, 2)
-                .padding(.bottom, 10)
+                .frame(width: 36, height: 34)
+                .contentShape(Rectangle())
             }
-            .glassEffect(.regular, in: .capsule)
+
+            PlayerMenuButton(
+                menuTitle: "Playback speed",
+                label: .text(speedLabel, size: 15, weight: .semibold),
+                items: speedMenuItems,
+                onOpen: pinControls
+            )
+            .frame(height: 34)
+            .padding(.horizontal, 10)
+            .contentShape(Rectangle())
+
+            if let next = nextEpisode {
+                Button {
+                    playNext(next)
+                } label: {
+                    Image(systemName: "forward.end.fill")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(.white)
+                        .frame(width: 36, height: 34)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Next episode")
+            }
         }
-        .padding(.horizontal, 16)
-        .padding(.bottom, 10)
+        .padding(.horizontal, 4)
+        .padding(.vertical, 1)
+        .glassEffect(.regular, in: Capsule())
     }
 
-    private var scrubBinding: Binding<Double> {
-        Binding(
-            get: {
-                let upper = max(playback.duration, 0.1)
-                let value = isScrubbing ? scrubTime : playback.currentTime
-                return min(max(value, 0), upper)
-            },
-            set: { scrubTime = $0 }
-        )
+    private var speedLabel: String {
+        "\(Self.speedText(playback.playbackSpeed))×"
     }
+
+    private static func speedText(_ speed: Float) -> String {
+        String(format: "%g", Double(speed))
+    }
+
+    private func serverMenuItems() -> [PlayerMenuAction] {
+        hosters.map { hoster in
+            PlayerMenuAction(title: hoster.name, isOn: selectedHoster?.id == hoster.id) {
+                Task { await choose(hoster) }
+                scheduleHide()
+            }
+        }
+    }
+
+    private func qualityMenuItems(_ videos: [VideoStream]) -> [PlayerMenuAction] {
+        videos.map { video in
+            PlayerMenuAction(title: video.qualityLabel, isOn: selectedStream?.id == video.id) {
+                select(video)
+                scheduleHide()
+            }
+        }
+    }
+
+    private func subtitleMenuItems(_ tracks: [VideoTrack]) -> [PlayerMenuAction] {
+        let uniqueTracks = tracks.reduce(into: [VideoTrack]()) { result, track in
+            if !result.contains(track) { result.append(track) }
+        }
+        var items: [PlayerMenuAction] = [
+            PlayerMenuAction(title: "Off", isOn: selectedSubtitle == nil) {
+                selectSubtitle(nil)
+                scheduleHide()
+            }
+        ]
+        items += uniqueTracks.map { track in
+            PlayerMenuAction(
+                title: subtitleLabel(track),
+                isOn: selectedSubtitle?.url == track.url && selectedSubtitle?.lang == track.lang
+            ) {
+                selectSubtitle(track)
+                scheduleHide()
+            }
+        }
+        return items
+    }
+
+    private func speedMenuItems() -> [PlayerMenuAction] {
+        Self.playbackSpeeds.map { speed in
+            let label = speed == 1.0 ? "Normal (1×)" : "\(Self.speedText(speed))×"
+            return PlayerMenuAction(title: label, isOn: abs(playback.playbackSpeed - speed) < 0.001) {
+                playback.setSpeed(speed)
+                scheduleHide()
+            }
+        }
+    }
+
+    private func subtitleOverlay(_ subtitle: String) -> some View {
+        Text(subtitle)
+            .font(.title3.weight(.semibold))
+            .foregroundStyle(.white)
+            .multilineTextAlignment(.center)
+            .shadow(color: .black, radius: 0, x: -1, y: 0)
+            .shadow(color: .black, radius: 0, x: 1, y: 0)
+            .shadow(color: .black, radius: 0, x: 0, y: -1)
+            .shadow(color: .black, radius: 0, x: 0, y: 1)
+            .shadow(color: .black.opacity(0.8), radius: 4)
+            .padding(.horizontal, 16)
+            .padding(.bottom, subtitleBottomInset)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: controlsVisible)
+            .allowsHitTesting(false)
+    }
+
+    // MARK: - Loading and failure states
 
     private var loadingState: some View {
         VStack(spacing: 12) {
@@ -624,16 +827,13 @@ struct AnimePlayerView: View {
                 .lineLimit(6)
                 .textSelection(.enabled)
             HStack(spacing: 12) {
-                Button("Try again") {
+                glassCapsuleButton("Try again") {
                     Task { await loadHosters() }
                 }
-                .buttonStyle(.borderedProminent)
 
-                Button("Close") {
+                glassCapsuleButton("Close") {
                     dismiss()
                 }
-                .buttonStyle(.bordered)
-                .tint(.white)
             }
         }
         .padding(24)
@@ -651,23 +851,32 @@ struct AnimePlayerView: View {
                 .lineLimit(6)
             HStack(spacing: 12) {
                 if selectedStream != nil {
-                    Button("Try again") {
+                    glassCapsuleButton("Try again") {
                         if let selectedStream { playback.load(selectedStream) }
                     }
-                    .buttonStyle(.borderedProminent)
                 }
                 if hosters.count > 1 {
-                    Button("Choose server") {
+                    glassCapsuleButton("Choose server") {
                         withAnimation(reduceMotion ? nil : .default) { controlsVisible = true }
                     }
-                    .buttonStyle(.bordered)
-                    .tint(.white)
                 }
             }
         }
         .padding(24)
-        .background(.black.opacity(0.75), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .background(Color.black.opacity(0.75), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
         .padding(24)
+    }
+
+    private func glassCapsuleButton(_ title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 18)
+                .frame(height: 40)
+        }
+        .buttonStyle(.plain)
+        .glassEffect(.regular.interactive(), in: Capsule())
     }
 
     // MARK: - Loading streams
@@ -812,41 +1021,32 @@ struct AnimePlayerView: View {
     }
 
     private var episodeEndedCard: some View {
-        VStack(spacing: 12) {
+        VStack(spacing: 14) {
             if let next = nextEpisode {
                 Text("Up next")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.white.opacity(0.6))
                 Text(next.name)
-                    .font(.headline)
-                    .foregroundStyle(.primary)
+                    .font(.title3.weight(.heavy))
+                    .foregroundStyle(.white)
                     .multilineTextAlignment(.center)
                     .lineLimit(2)
-                Button {
+                glassCapsuleButton("Play next episode") {
                     playNext(next)
-                } label: {
-                    Label("Play next episode", systemImage: "forward.end.fill")
-                        .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(.borderedProminent)
             } else {
                 Text("Episode finished")
-                    .font(.headline)
-                    .foregroundStyle(.primary)
+                    .font(.title3.weight(.heavy))
+                    .foregroundStyle(.white)
             }
-            Button {
+            glassCapsuleButton("Replay") {
                 playback.seek(to: 0)
                 playback.togglePlay()
-            } label: {
-                Text("Replay")
-                    .frame(maxWidth: .infinity)
             }
-            .buttonStyle(.bordered)
-            .tint(.white)
         }
-        .padding(18)
+        .padding(22)
         .frame(maxWidth: 300)
-        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+        .background(Color.black.opacity(0.65), in: RoundedRectangle(cornerRadius: 24, style: .continuous))
         .padding(24)
     }
 
@@ -863,6 +1063,7 @@ struct AnimePlayerView: View {
 
     private func endPlaybackSession() {
         hideTask?.cancel()
+        collapseTitleTask?.cancel()
         playback.shutdown()
         if store.settings.keepScreenOn {
             UIApplication.shared.isIdleTimerDisabled = false
@@ -879,6 +1080,13 @@ struct AnimePlayerView: View {
         }
     }
 
+    private func pinControls() {
+        hideTask?.cancel()
+        if !controlsVisible {
+            withAnimation(reduceMotion ? nil : .default) { controlsVisible = true }
+        }
+    }
+
     private func skipActive(_ range: SkipRange) {
         playback.seek(to: range.timestamp.end)
         if controlsVisible { scheduleHide() }
@@ -888,21 +1096,21 @@ struct AnimePlayerView: View {
         Button {
             skipActive(skip)
         } label: {
-            HStack(spacing: 6) {
+            HStack(spacing: 5) {
                 Image(systemName: "forward.end.fill")
-                    .font(.caption.weight(.semibold))
+                    .font(.system(size: 15, weight: .medium))
                 Text(skip.title)
                     .font(.subheadline.weight(.semibold))
                 Text("\(secondsLeft(in: skip))s")
                     .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(.white.opacity(0.6))
             }
-            .foregroundStyle(.primary)
+            .foregroundStyle(.white)
             .padding(.horizontal, 14)
-            .padding(.vertical, 10)
+            .frame(height: 36)
         }
         .buttonStyle(.plain)
-        .glassEffect(.regular.interactive(), in: .capsule)
+        .glassEffect(.regular.interactive(), in: Capsule())
         .accessibilityLabel("\(skip.title), \(secondsLeft(in: skip)) seconds left")
     }
 
@@ -916,6 +1124,139 @@ struct AnimePlayerView: View {
             withAnimation { controlsVisible = false }
         }
     }
+}
+
+// MARK: - Progress bar
+
+/// The seek bar under the player controls: a slim rounded track that opens up while dragged,
+/// with the elapsed and total time underneath, split wherever the stream has skip segments.
+private struct PlayerProgressBar: View {
+    let currentTime: Double
+    let duration: Double
+    let ranges: [ClosedRange<Double>]
+    let onScrubStart: () -> Void
+    let onSeek: (Double) -> Void
+    let onScrubEnd: () -> Void
+
+    @State private var isDragging = false
+    @State private var dragTime: Double = 0
+    @State private var dragStartX: CGFloat = 0
+    @State private var dragStartTime: Double = 0
+
+    private var displayTime: Double { isDragging ? dragTime : currentTime }
+
+    private var progress: Double {
+        guard duration > 0 else { return 0 }
+        return min(max(displayTime / duration, 0), 1)
+    }
+
+    private var barHeight: CGFloat { isDragging ? 9 : 7 }
+
+    private var breakpoints: [Double] {
+        guard duration > 0 else { return [] }
+        var times: [Double] = []
+        for range in ranges {
+            times.append(range.lowerBound)
+            times.append(range.upperBound)
+        }
+        let normalized = times.filter { $0 > 0 && $0 < duration }.map { $0 / duration }
+        return Array(Set(normalized)).sorted()
+    }
+
+    var body: some View {
+        VStack(spacing: 2) {
+            GeometryReader { geo in
+                segmentedTrack(in: geo)
+                    .frame(height: barHeight)
+                    .frame(maxHeight: .infinity, alignment: .center)
+                    .overlay {
+                        Color.clear
+                            .contentShape(Rectangle())
+                            .gesture(
+                                DragGesture(minimumDistance: 0)
+                                    .onChanged { value in
+                                        if !isDragging {
+                                            dragStartX = value.startLocation.x
+                                            dragStartTime = currentTime
+                                            isDragging = true
+                                            onScrubStart()
+                                        }
+                                        let width = max(geo.size.width, 1)
+                                        let delta = (value.location.x - dragStartX) / width * duration
+                                        dragTime = min(max(dragStartTime + delta, 0), duration)
+                                    }
+                                    .onEnded { _ in
+                                        let target = dragTime
+                                        isDragging = false
+                                        onSeek(target)
+                                        onScrubEnd()
+                                    }
+                            )
+                    }
+            }
+            .frame(height: 28)
+
+            HStack {
+                Text(Self.timeText(displayTime))
+                    .foregroundStyle(.white)
+                Spacer()
+                Text(Self.timeText(duration))
+                    .foregroundStyle(.white.opacity(0.6))
+            }
+            .font(.caption2)
+            .monospacedDigit()
+        }
+        .scaleEffect(x: isDragging ? 1.04 : 1.0, y: isDragging ? 1.25 : 1.0, anchor: .center)
+        .animation(.interactiveSpring(response: 0.3, dampingFraction: 0.7), value: isDragging)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Playback position")
+        .accessibilityValue("\(Self.timeText(displayTime)) of \(Self.timeText(duration))")
+        .accessibilityAdjustableAction { direction in
+            let step = max(duration * 0.05, 10)
+            switch direction {
+            case .increment:
+                onSeek(min(currentTime + step, max(duration, 0)))
+            case .decrement:
+                onSeek(max(currentTime - step, 0))
+            @unknown default:
+                break
+            }
+        }
+    }
+
+    private func segmentedTrack(in geo: GeometryProxy) -> some View {
+        let boundaries = [0.0] + breakpoints + [1.0]
+        let count = max(boundaries.count - 1, 1)
+        let gap: CGFloat = 2
+        let totalWidth = geo.size.width - CGFloat(max(count - 1, 0)) * gap
+        let radius = barHeight / 2
+
+        return ZStack(alignment: .leading) {
+            ForEach(0..<count, id: \.self) { index in
+                let left = boundaries[index]
+                let right = boundaries[index + 1]
+                let subWidth = CGFloat(right - left) * totalWidth
+                let originX = CGFloat(left) * totalWidth + CGFloat(index) * gap
+
+                ZStack(alignment: .leading) {
+                    RoundedRectangle(cornerRadius: radius)
+                        .fill(Color.white.opacity(0.25))
+                    RoundedRectangle(cornerRadius: radius)
+                        .fill(Color.white)
+                        .frame(width: fillWidth(from: left, to: right, value: progress, width: subWidth))
+                }
+                .frame(width: subWidth, height: barHeight)
+                .offset(x: originX)
+            }
+        }
+        .frame(width: geo.size.width, height: barHeight, alignment: .leading)
+    }
+
+    private func fillWidth(from left: Double, to right: Double, value: Double, width: CGFloat) -> CGFloat {
+        if value <= left { return 0 }
+        if value >= right { return width }
+        return CGFloat((value - left) / (right - left)) * width
+    }
 
     private static func timeText(_ seconds: Double) -> String {
         guard seconds.isFinite, seconds > 0 else { return "0:00" }
@@ -926,6 +1267,108 @@ struct AnimePlayerView: View {
         if hours > 0 { return String(format: "%d:%02d:%02d", hours, minutes, secs) }
         return String(format: "%d:%02d", minutes, secs)
     }
+}
+
+// MARK: - Controls
+
+private struct PlayerMenuAction {
+    let title: String
+    let isOn: Bool
+    let action: () -> Void
+
+    init(title: String, isOn: Bool = false, action: @escaping () -> Void) {
+        self.title = title
+        self.isOn = isOn
+        self.action = action
+    }
+}
+
+/// A player menu backed by UIMenu, so the menu stays put while the player repaints its time.
+private struct PlayerMenuButton: UIViewRepresentable {
+    enum Label {
+        case symbol(_ name: String, size: CGFloat, weight: UIImage.SymbolWeight)
+        case text(_ text: String, size: CGFloat, weight: UIFont.Weight)
+    }
+
+    let menuTitle: String
+    let label: Label
+    let items: () -> [PlayerMenuAction]
+    var onOpen: () -> Void = {}
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(items: items, onOpen: onOpen)
+    }
+
+    func makeUIView(context: Context) -> UIButton {
+        let button = UIButton(type: .system)
+        button.showsMenuAsPrimaryAction = true
+        button.tintColor = .white
+        button.setContentHuggingPriority(.required, for: .horizontal)
+        button.setContentCompressionResistancePriority(.required, for: .horizontal)
+        button.accessibilityLabel = menuTitle
+        context.coordinator.button = button
+        context.coordinator.apply(label, to: button)
+
+        let coordinator = context.coordinator
+        let deferred = UIDeferredMenuElement.uncached { [weak coordinator] completion in
+            completion(coordinator?.menuElements() ?? [])
+            DispatchQueue.main.async { coordinator?.onOpen() }
+        }
+        button.menu = UIMenu(title: menuTitle, children: [deferred])
+        return button
+    }
+
+    func updateUIView(_ button: UIButton, context: Context) {
+        context.coordinator.items = items
+        context.coordinator.onOpen = onOpen
+        button.accessibilityLabel = menuTitle
+        context.coordinator.apply(label, to: button)
+    }
+
+    final class Coordinator {
+        var items: () -> [PlayerMenuAction]
+        var onOpen: () -> Void
+        weak var button: UIButton?
+
+        init(items: @escaping () -> [PlayerMenuAction], onOpen: @escaping () -> Void) {
+            self.items = items
+            self.onOpen = onOpen
+        }
+
+        func menuElements() -> [UIMenuElement] {
+            items().map { item in
+                UIAction(title: item.title, state: item.isOn ? .on : .off) { _ in
+                    item.action()
+                }
+            }
+        }
+
+        func apply(_ label: Label, to button: UIButton) {
+            switch label {
+            case let .symbol(name, size, weight):
+                let config = UIImage.SymbolConfiguration(pointSize: size, weight: weight)
+                button.setImage(UIImage(systemName: name, withConfiguration: config), for: .normal)
+                button.setTitle(nil, for: .normal)
+            case let .text(text, size, weight):
+                button.setImage(nil, for: .normal)
+                button.setTitle(text, for: .normal)
+                button.setTitleColor(.white, for: .normal)
+                button.titleLabel?.font = .systemFont(ofSize: size, weight: weight)
+            }
+        }
+    }
+}
+
+private struct AirPlayRouteButton: UIViewRepresentable {
+    func makeUIView(context: Context) -> AVRoutePickerView {
+        let view = AVRoutePickerView()
+        view.tintColor = .white
+        view.activeTintColor = .white
+        view.prioritizesVideoDevices = true
+        return view
+    }
+
+    func updateUIView(_ uiView: AVRoutePickerView, context: Context) {}
 }
 
 // MARK: - The video surface

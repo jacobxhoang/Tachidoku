@@ -1593,6 +1593,17 @@ final class VirtualMachine {
             }
 
             let target = callableVirtual(referenceIndex: referenceIndex, owner: actualClass)
+            if case .missing = target, let proxy = payload(at: receiver, as: NativeCoverageProxy.self) {
+                let reference = dex.methodReferences[referenceIndex]
+                return try invokeCoverageProxy(
+                    proxy,
+                    receiver: receiver,
+                    owner: reference.owner,
+                    name: reference.name,
+                    descriptor: reference.descriptor,
+                    argumentWords: argumentWords
+                )
+            }
             return try perform(target, argumentWords: argumentWords, referenceIndex: referenceIndex)
         }
     }
