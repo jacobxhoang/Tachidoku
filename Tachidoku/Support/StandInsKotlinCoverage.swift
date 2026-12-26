@@ -666,9 +666,10 @@ extension VirtualMachine {
         let destOffset = Int(int(args, 2)) * elementWords
         let start = Int(int(args, 3)) * elementWords
         let end = Int(int(args, 4)) * elementWords
+        guard destOffset >= 0, destOffset <= destination.words.count else { return .object(handle(args, 1)) }
         let from = min(max(start, 0), source.words.count)
         let to = min(max(end, from), source.words.count)
-        let count = min(to - from, max(destination.words.count - destOffset, 0))
+        let count = min(to - from, destination.words.count - destOffset)
         if count > 0 {
             for offset in 0..<count { destination.words[destOffset + offset] = source.words[from + offset] }
         }
@@ -1289,11 +1290,13 @@ extension VirtualMachine {
         }
         register("\(character).highSurrogate(I)C") { vm, args in
             let value = UInt32(bitPattern: vm.int(args, 0))
-            return .int(Int32(0xD800 + ((value - 0x10000) >> 10)))
+            let offset = value >= 0x10000 ? value &- 0x10000 : 0
+            return .int(Int32(bitPattern: 0xD800 + (offset >> 10)))
         }
         register("\(character).lowSurrogate(I)C") { vm, args in
             let value = UInt32(bitPattern: vm.int(args, 0))
-            return .int(Int32(0xDC00 + ((value - 0x10000) & 0x3FF)))
+            let offset = value >= 0x10000 ? value &- 0x10000 : 0
+            return .int(Int32(bitPattern: 0xDC00 + (offset & 0x3FF)))
         }
         register("\(character).codePointAt(Ljava/lang/CharSequence;I)I") { vm, args in
             let units = Array(vm.broadSequenceText(vm.handle(args, 0)).utf16)
@@ -1463,7 +1466,7 @@ extension VirtualMachine {
         register("kotlin.time.Instant.<init>(JJ)Lkotlin/time/Instant;".replacingOccurrences(of: ".<init>", with: "constructor-impl")) { _, _ in .long(0) }
         register("kotlin.time.Instant.toEpochMilliseconds-impl(Lkotlin/time/Instant;)J") { vm, args in
             guard let instant = vm.payload(at: vm.handle(args, 0), as: NativeInstant.self) else { return .long(0) }
-            return .long(instant.seconds * 1000 + Int64(instant.nanoseconds / 1_000_000))
+            return .long(instant.seconds &* 1000 &+ Int64(instant.nanoseconds / 1_000_000))
         }
         register("kotlin.time.Instant.getEpochSeconds-impl(Lkotlin/time/Instant;)J") { vm, args in
             .long(vm.payload(at: vm.handle(args, 0), as: NativeInstant.self)?.seconds ?? 0)

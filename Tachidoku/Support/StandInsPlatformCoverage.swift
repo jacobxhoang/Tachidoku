@@ -1152,7 +1152,9 @@ extension VirtualMachine {
         }
         register("\(bitSet).set(II)V") { vm, args in
             guard let set = vm.payload(at: vm.handle(args, 0), as: NativeBitSet.self) else { return .void }
-            for index in Int(vm.int(args, 1))..<Int(vm.int(args, 2)) { set.bits.insert(index) }
+            let from = max(Int(vm.int(args, 1)), 0)
+            let to = max(Int(vm.int(args, 2)), from)
+            for index in from..<to { set.bits.insert(index) }
             return .void
         }
         register("\(bitSet).get(I)Z") { vm, args in

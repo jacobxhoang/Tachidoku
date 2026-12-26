@@ -80,6 +80,8 @@ object ExtensionRegistry {
 
     private val classLoaders = ConcurrentHashMap<String, URLClassLoader>()
     private val loaded = ConcurrentHashMap<String, List<LoadedSource>>()
+    /** One lock per package: building its sources, replacing it and removing it run one at a time. */
+    private val packageLocks = ConcurrentHashMap<String, Any>()
     /** Installed extensions as last read: every call on a source asks for them, and reading
      *  each package's JSON from disk again for every page or chapter is wasted work. */
     @Volatile
@@ -116,6 +118,7 @@ object ExtensionRegistry {
         trustedFile.writeText((kept + "$pkg $signer").joinToString("\n", postfix = "\n"))
     }
 
+    @Synchronized
     fun installed(): List<InstalledExtension> {
         installedCache?.let { return it }
         return root.listFiles { f -> f.extension == "json" }.orEmpty()
@@ -124,6 +127,7 @@ object ExtensionRegistry {
             .also { installedCache = it }
     }
 
+    @Synchronized
     fun installedOrNull(pkg: String): InstalledExtension? =
         infoFile(pkg).takeIf { it.exists() }?.let { json.decodeFromString<InstalledExtension>(it.readText()) }
 
@@ -161,31 +165,48 @@ object ExtensionRegistry {
             }
             if (info.sourceClassNames.isEmpty()) throw ExtensionInstallException("${ext.name} declares no source class.")
 
-            uninstall(ext.packageName)
-            val binary = if (ext.jarUrl != null && !forceDex2jar) {
-                installPrebuiltJar(ext, info)
-                ExtensionBinary.PREBUILT_JAR
-            } else {
-                ApkConverter.convert(apk, jarFile(ext.packageName))
-                ExtensionBinary.DEX2JAR
-            }
+            // Build the new JAR beside the installed one first: an update that fails leaves the
+            // extension it replaces as it was.
+            val stagedJar = File(root, "${ext.packageName}.jar.new")
+            stagedJar.delete()
+            try {
+                val binary = if (ext.jarUrl != null && !forceDex2jar) {
+                    installPrebuiltJar(ext, info, stagedJar)
+                    ExtensionBinary.PREBUILT_JAR
+                } else {
+                    ApkConverter.convert(apk, stagedJar)
+                    ExtensionBinary.DEX2JAR
+                }
 
-            val installed = InstalledExtension(
-                packageName = info.packageName,
-                name = ext.name,
-                kind = kind,
-                versionName = info.versionName,
-                versionCode = info.versionCode,
-                libVersion = info.libVersion,
-                sourceClassNames = info.sourceClassNames,
-                signerSha256 = info.signerSha256,
-                repoBaseUrl = repo.baseUrl,
-                nsfw = ext.nsfw,
-                binary = binary,
-            )
-            infoFile(ext.packageName).writeText(json.encodeToString(installed))
-            installedCache = null
-            return installed
+                val installed = InstalledExtension(
+                    packageName = info.packageName,
+                    name = ext.name,
+                    kind = kind,
+                    versionName = info.versionName,
+                    versionCode = info.versionCode,
+                    libVersion = info.libVersion,
+                    sourceClassNames = info.sourceClassNames,
+                    signerSha256 = info.signerSha256,
+                    repoBaseUrl = repo.baseUrl,
+                    nsfw = ext.nsfw,
+                    binary = binary,
+                )
+                synchronized(packageLock(ext.packageName)) {
+                    loaded.remove(ext.packageName)
+                    sourceById.clear()
+                    // The old class loader is left for the garbage collector: closing its JAR
+                    // while an older source call is still running can pull the file from under it.
+                    classLoaders.remove(ext.packageName)
+                    replace(File(root, "${ext.packageName}.jar"), stagedJar)
+                    val stagedInfo = File(root, "${ext.packageName}.json.tmp")
+                    stagedInfo.writeText(json.encodeToString(installed))
+                    replace(infoFile(ext.packageName), stagedInfo)
+                    synchronized(this) { installedCache = null }
+                }
+                return installed
+            } finally {
+                stagedJar.delete()
+            }
         } finally {
             apk.delete()
         }
@@ -199,8 +220,8 @@ object ExtensionRegistry {
      * The JAR isn't signed, so it is accepted only alongside an APK whose signature was already
      * checked, and only if both describe the same package and version.
      */
-    private fun installPrebuiltJar(ext: RepoExtension, verifiedApk: ApkInfo) {
-        val jar = jarFile(ext.packageName)
+    private fun installPrebuiltJar(ext: RepoExtension, verifiedApk: ApkInfo, target: File) {
+        val jar = target
         download(ext.jarUrl!!, jar)
         val jarInfo = runCatching { ApkConverter.readJarInfo(jar) }.getOrElse {
             jar.delete()
@@ -219,26 +240,33 @@ object ExtensionRegistry {
 
     /** Rebuilds an extension's sources on next use, after a setting changed (the class loader is kept). */
     fun reload(pkg: String) {
-        loaded.remove(pkg)
-        sourceById.clear()
+        synchronized(packageLock(pkg)) {
+            loaded.remove(pkg)
+            sourceById.clear()
+        }
     }
 
     fun uninstall(pkg: String) {
-        loaded.remove(pkg)
-        sourceById.clear()
-        classLoaders.remove(pkg)?.close()
-        jarFile(pkg).delete()
-        infoFile(pkg).delete()
-        installedCache = null
+        synchronized(packageLock(pkg)) {
+            loaded.remove(pkg)
+            sourceById.clear()
+            // Not closed here: a call on the old sources may still be using its classes.
+            classLoaders.remove(pkg)
+            jarFile(pkg).delete()
+            infoFile(pkg).delete()
+            synchronized(this) { installedCache = null }
+        }
     }
 
     /** Builds (once) and returns the sources an installed extension provides. */
-    fun sources(pkg: String): List<LoadedSource> =
-        loaded.computeIfAbsent(pkg) {
+    fun sources(pkg: String): List<LoadedSource> {
+        loaded[pkg]?.let { return it }
+        synchronized(packageLock(pkg)) {
+            loaded[pkg]?.let { return it }
             val info = installedOrNull(pkg) ?: throw ExtensionInstallException("$pkg isn't installed.")
             val loader = classLoaders.computeIfAbsent(pkg) { ChildFirstURLClassLoader(arrayOf(jarFile(pkg).toURI().toURL())) }
 
-            info.sourceClassNames.flatMap { className ->
+            val built = info.sourceClassNames.flatMap { className ->
                 val instance = Class.forName(className, false, loader).getDeclaredConstructor().newInstance()
                 when (instance) {
                     is Source -> listOf(LoadedSource.Manga(instance, pkg))
@@ -248,7 +276,20 @@ object ExtensionRegistry {
                     else -> throw ExtensionInstallException("$className isn't a source or source factory.")
                 }
             }
+            loaded[pkg] = built
+            return built
         }
+    }
+
+    private fun packageLock(pkg: String): Any = packageLocks.computeIfAbsent(pkg) { Any() }
+
+    private fun replace(target: File, staged: File) {
+        target.delete()
+        if (!staged.renameTo(target)) {
+            staged.copyTo(target, overwrite = true)
+            staged.delete()
+        }
+    }
 
     fun allSources(): List<LoadedSource> = installed().flatMap { runCatching { sources(it.packageName) }.getOrDefault(emptyList()) }
 

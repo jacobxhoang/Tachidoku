@@ -987,8 +987,14 @@ final class RuntimeSource: MangaSource {
         let package = Package(dex: dex, archive: archive)
 
         packageLock.lock()
+        let previous = packages[url.path]
         packages[url.path] = (size, modified, package)
         packageLock.unlock()
+        if let previous, previous.size != size || previous.modified != modified {
+            // A new build replaced the package: machines kept for the old one belong to code
+            // that is gone, so the next call builds a machine for the new build.
+            invalidateSessions(packageURL: url)
+        }
         return LoadedPackage(size: size, modified: modified, package: package)
     }
 

@@ -155,19 +155,19 @@ final class ExtensionRepositories {
 
     /// When each repository's index was last read: the Extensions list asks for
     /// a fresh one when it is old, instead of downloading every index on each visit.
-    private var refreshedAt: [String: Date] = [:]
+    @ObservationIgnored private var refreshedAt: [String: Date] = [:]
 
     /// Where a package sits in the catalogues, by its package name: built once
     /// for the whole list instead of scanning every entry for each row.
-    private var packageIndex: [String: (repository: Repository, entry: RepositoryExtension)]?
+    @ObservationIgnored private var packageIndex: [String: (repository: Repository, entry: RepositoryExtension)]?
 
     /// Icons remembered by package name across launches: a repository's index is not kept on
     /// disk, so without them Browse could show only the bundled catalogue's icons after a restart.
-    private var savedIcons: [String: String] = [:]
+    @ObservationIgnored private var savedIcons: [String: String] = [:]
     @ObservationIgnored private let iconsQueue = DispatchQueue(label: "yomu.extension-icons", qos: .utility)
 
     private let storeURL: URL
-    private var didLoad = false
+    @ObservationIgnored private var didLoad = false
 
     private static let userAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
 
@@ -224,7 +224,7 @@ final class ExtensionRepositories {
         let entries: [RepositoryExtension]
         let signingKey: String?
     }
-    private var builtInTask: Task<BundledIndex?, Never>?
+    @ObservationIgnored private var builtInTask: Task<BundledIndex?, Never>?
 
     /// Puts the shipped catalogue in place: its repository first in the list, with the index it
     /// came with, until a refresh fetches a newer one.
@@ -298,6 +298,7 @@ final class ExtensionRepositories {
 
     /// Keeps the icon addresses of a catalogue on disk, so the sources of extensions installed
     /// from it still show their pictures after a restart, before the index is fetched again.
+    @MainActor
     private func rememberIcons(from list: [RepositoryExtension]) {
         var changed = false
         for entry in list {
@@ -348,53 +349,60 @@ final class ExtensionRepositories {
         }
 
         let fetched = try await Self.fetchIndex(url: url)
-        var repository = Repository(urlString: address, addedAt: Date())
-        repository.name = fetched.name
-        repository.signingKey = fetched.signingKey
+        // Changes land on the main thread: views read and observe these lists, and the fetch
+        // above is the only part that should run off it.
+        await MainActor.run {
+            var repository = Repository(urlString: address, addedAt: Date())
+            repository.name = fetched.name
+            repository.signingKey = fetched.signingKey
 
-        if let existing = repositories.firstIndex(where: { $0.id == repository.id }) {
-            var changed = false
-            if let name = fetched.name, repositories[existing].name != name {
-                repositories[existing].name = name
-                changed = true
+            if let existing = repositories.firstIndex(where: { $0.id == repository.id }) {
+                var changed = false
+                if let name = fetched.name, repositories[existing].name != name {
+                    repositories[existing].name = name
+                    changed = true
+                }
+                if fetched.signingKey != nil, repositories[existing].signingKey != fetched.signingKey {
+                    repositories[existing].signingKey = fetched.signingKey
+                    changed = true
+                }
+                if changed { save() }
+            } else {
+                repositories.append(repository)
+                save()
             }
-            if fetched.signingKey != nil, repositories[existing].signingKey != fetched.signingKey {
-                repositories[existing].signingKey = fetched.signingKey
-                changed = true
-            }
-            if changed { save() }
-        } else {
-            repositories.append(repository)
-            save()
+
+            entries[repository.id] = fetched.entries
+            rememberIcons(from: fetched.entries)
+            errors[repository.id] = nil
+            refreshedAt[repository.id] = Date()
+            packageIndex = nil
+            revision += 1
         }
-
-        entries[repository.id] = fetched.entries
-        rememberIcons(from: fetched.entries)
-        errors[repository.id] = nil
-        refreshedAt[repository.id] = Date()
-        packageIndex = nil
-        revision += 1
     }
 
     func refresh(_ repository: Repository) async {
-        guard !loading.contains(repository.id), let url = URL(string: repository.urlString) else {
-            return
+        guard let url = URL(string: repository.urlString) else { return }
+        let started = await MainActor.run { () -> Bool in
+            guard !loading.contains(repository.id) else { return false }
+            loading.insert(repository.id)
+            return true
         }
-
-        loading.insert(repository.id)
-        defer { loading.remove(repository.id) }
+        guard started else { return }
 
         do {
             let fetched = try await Self.fetchIndex(url: url)
-            apply(.success(fetched), to: repository)
+            await MainActor.run { apply(.success(fetched), to: repository) }
         } catch {
-            errors[repository.id] = error.localizedDescription
+            await MainActor.run { errors[repository.id] = error.localizedDescription }
         }
+        await MainActor.run { loading.remove(repository.id) }
     }
 
     /// Refreshes a repository only when its index is old or missing: opening the
     /// Extensions list should not fetch and parse every catalogue on the way to
     /// adding one. Pulling the repository down reads it again whatever its age.
+    @MainActor
     func refreshIfStale(_ repository: Repository, within age: TimeInterval = 600) async {
         if let read = refreshedAt[repository.id],
            Date().timeIntervalSince(read) < age,
@@ -448,6 +456,7 @@ final class ExtensionRepositories {
         }
     }
 
+    @MainActor
     private func apply(_ result: Result<RepositoryIndex, RefreshError>, to repository: Repository) {
         switch result {
         case .success(let fetched):
@@ -476,13 +485,15 @@ final class ExtensionRepositories {
 
     func remove(_ repository: Repository) {
         guard !repository.isBuiltIn else { return }
-        repositories.removeAll { $0.id == repository.id }
-        entries[repository.id] = nil
-        errors[repository.id] = nil
-        refreshedAt[repository.id] = nil
-        packageIndex = nil
-        revision += 1
-        save()
+        Task { @MainActor in
+            repositories.removeAll { $0.id == repository.id }
+            entries[repository.id] = nil
+            errors[repository.id] = nil
+            refreshedAt[repository.id] = nil
+            packageIndex = nil
+            revision += 1
+            save()
+        }
     }
 
     // MARK: - The index

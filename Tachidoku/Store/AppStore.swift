@@ -392,6 +392,10 @@ final class AppStore {
 
     @ObservationIgnored private var hostRefresh: Task<Void, Never>?
     @ObservationIgnored private var hostRefreshID = 0
+    /// Whether this launch already class-loaded every installed extension on the host. A
+    /// refresh after an install or update only warms the packages that changed, so it never
+    /// races an update with a warm-up of the extension being replaced.
+    @ObservationIgnored private var didWarmHost = false
 
     /// Starts the Yomu host (the extensions' own code on the embedded JVM, in
     /// ExtensionRuntime/) and reads what it installed and what those extensions provide.
@@ -482,7 +486,9 @@ final class AppStore {
             invalidateSourceCache()
             hostError = nil
             if changed { saveHostCache(HostCache(installed: hostInstalled, sources: sources)) }
-            warmHostExtensions(packages)
+            let toWarm = didWarmHost ? needsLoading : packages
+            didWarmHost = true
+            warmHostExtensions(toWarm)
             Task { @MainActor [weak self] in
                 await self?.installMissingInterpreterCopies()
             }

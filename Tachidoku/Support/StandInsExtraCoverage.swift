@@ -572,6 +572,9 @@ extension VirtualMachine {
         }
         register("kotlin.text.CharsKt.digitToChar(I)C") { vm, args in
             let digit = Int(vm.int(args, 0))
+            guard digit >= 0, digit < 36 else {
+                throw InterpreterError.javaException("IllegalArgumentException: invalid digit $digit")
+            }
             let scalar: UInt16
             if digit < 10 { scalar = UInt16(48 + digit) } else { scalar = UInt16(65 + digit - 10) }
             return .int(Int32(scalar))
@@ -1179,7 +1182,7 @@ extension VirtualMachine {
                 return temporal.millis
             }
             if let box = vm.payload(at: handle, as: NativeBox.self) {
-                return Int64(bitPattern: UInt64(box.bits)) * 1000
+                return Int64(bitPattern: UInt64(box.bits)) &* 1000
             }
             return 0
         }
@@ -1280,7 +1283,7 @@ extension VirtualMachine {
         register("\(ai).get(I)I") { vm, args in
             let list = vm.payload(at: vm.handle(args, 0), as: NativeList.self)?.items ?? []
             let index = Int(vm.int(args, 1))
-            return .int(index < list.count ? vm.intOf(list[index]) : 0)
+            return .int(index >= 0 && index < list.count ? vm.intOf(list[index]) : 0)
         }
         register("\(ai).set(II)V") { vm, args in
             if let list = vm.payload(at: vm.handle(args, 0), as: NativeList.self) {
@@ -1553,7 +1556,18 @@ extension VirtualMachine {
             case "HOURS": factor = 3_600_000_000_000
             default: factor = 1_000_000_000
             }
-            return .long(Int64(value * factor))
+            let product = value * factor
+            let clamped: Double
+            if product.isNaN {
+                clamped = 0
+            } else if product >= 9_223_372_036_854_774_784.0 {
+                clamped = 9_223_372_036_854_774_784.0
+            } else if product <= -9_223_372_036_854_775_808.0 {
+                clamped = -9_223_372_036_854_775_808.0
+            } else {
+                clamped = product
+            }
+            return .long(Int64(clamped))
         }
         for (name, passed) in [("hasPassedNow-impl", true), ("hasNotPassedNow-impl", false)] {
             register("kotlin.time.TimeSource$Monotonic$ValueTimeMark.\(name)(J)Z") { vm, args in

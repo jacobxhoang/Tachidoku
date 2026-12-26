@@ -175,8 +175,10 @@ struct ExtensionsView: View {
                                 item: item,
                                 iconURL: store.iconURL(forPackage: item.packageName, repoBaseURL: item.repoBaseUrl),
                                 update: store.update(for: item),
-                                isUpdating: updatingPackage == item.packageName
+                                isUpdating: updatingPackage == item.packageName,
+                                isBusy: updatingPackage != nil
                             ) {
+                                guard updatingPackage == nil else { return }
                                 updatingPackage = item.packageName
                                 Task {
                                     do {
@@ -535,6 +537,7 @@ private struct HostExtensionRow: View {
     var iconURL: URL?
     var update: (repository: ExtensionRepositories.Repository, entry: RepositoryExtension)?
     var isUpdating: Bool
+    var isBusy: Bool = false
     var onUpdate: () -> Void
 
     var body: some View {
@@ -566,6 +569,7 @@ private struct HostExtensionRow: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
+                .disabled(isBusy)
                 // The button stays small; the whole 44-point height takes the tap.
                 .frame(minHeight: 44)
                 .contentShape(Rectangle())
